@@ -317,11 +317,14 @@ function deleteTransaction(id) {
   const tx = state.transactions.find(t => t.id === id);
   if (!tx) return;
 
-  // If this is a goal transfer, reverse the goal amount
+  // If this is a goal transfer, reverse the goal amount and investedAmount
   if (tx.isGoalTransfer && tx.goalId) {
     const goal = state.goals.find(g => g.id === tx.goalId);
     if (goal) {
       goal.current = parseFloat(Math.max(0, goal.current - tx.amount).toFixed(2));
+      if (typeof goal.investedAmount !== 'undefined') {
+        goal.investedAmount = parseFloat(Math.max(0, goal.investedAmount - tx.amount).toFixed(2));
+      }
     }
   }
 
