@@ -608,10 +608,10 @@ function renderTransactionItems(container, txs) {
       <div class="tx-right">
         <span class="tx-amount ${escAttr(tx.type)}">${tx.type === 'income' ? '+' : '-'}${fmt(tx.amount)}</span>
         <div class="tx-actions">
-          ${!tx.isGoalTransfer ? `<button class="tx-edit" onclick="openEditTransaction('${escAttr(tx.id)}')" aria-label="Editar">
+          ${!tx.isGoalTransfer ? `<button class="tx-edit" data-action="edit-tx" data-id="${escAttr(tx.id)}" aria-label="Editar">
             <i class="fa-solid fa-pen"></i>
           </button>` : ''}
-          <button class="tx-delete" onclick="deleteTransaction('${escAttr(tx.id)}')" aria-label="Remover">
+          <button class="tx-delete" data-action="delete-tx" data-id="${escAttr(tx.id)}" aria-label="Remover">
             <i class="fa-solid fa-trash-can"></i>
           </button>
         </div>
@@ -653,10 +653,10 @@ function renderGoals() {
             <span class="goal-name">${escHtml(g.name)}</span>
           </div>
           <div class="goal-actions">
-            <button class="goal-action-btn" onclick="openAddToGoal('${escAttr(g.id)}')" title="Adicionar valor">
+            <button class="goal-action-btn" data-action="add-to-goal" data-id="${escAttr(g.id)}" title="Adicionar valor">
               <i class="fa-solid fa-plus"></i>
             </button>
-            <button class="goal-action-btn del" onclick="deleteGoal('${escAttr(g.id)}')" title="Remover meta">
+            <button class="goal-action-btn del" data-action="delete-goal" data-id="${escAttr(g.id)}" title="Remover meta">
               <i class="fa-solid fa-trash-can"></i>
             </button>
           </div>
@@ -874,6 +874,21 @@ function renderAll() {
   renderGoals();
   renderPlan();
 }
+
+// ==========================================
+// EVENT DELEGATION
+// ==========================================
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const id = btn.dataset.id;
+  if (action === 'edit-tx') openEditTransaction(id);
+  else if (action === 'delete-tx') deleteTransaction(id);
+  else if (action === 'add-to-goal') openAddToGoal(id);
+  else if (action === 'delete-goal') deleteGoal(id);
+});
 
 // ==========================================
 // INIT
