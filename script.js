@@ -41,6 +41,9 @@ const CHART_COLORS = [
   '#06b6d4', '#f97316', '#ec4899', '#10b981', '#6366f1',
 ];
 
+// Taxa diaria padrao (~0.026% ao dia, ~0.8% ao mes - Tesouro Selic 2031)
+const TAXA_DIARIA_PADRAO = 0.00026;
+
 let state = loadState();
 let currentMonth = new Date().getMonth();
 let currentYear = new Date().getFullYear();
@@ -50,6 +53,7 @@ let activeFilter = 'all';
 let editingGoalId = null;
 let categoryChart = null;
 let balanceChart = null;
+let investmentChart = null;
 let toastTimer = null;
 
 // ==========================================
@@ -59,7 +63,19 @@ let toastTimer = null;
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const data = JSON.parse(raw);
+      // Migrate old goals to include yield fields
+      if (data.goals) {
+        data.goals.forEach(g => {
+          if (typeof g.investedAmount === 'undefined') g.investedAmount = g.current || 0;
+          if (!g.lastUpdate) g.lastUpdate = new Date().toISOString().split('T')[0];
+          if (typeof g.taxaDiaria === 'undefined') g.taxaDiaria = TAXA_DIARIA_PADRAO;
+          if (!g.yieldHistory) g.yieldHistory = [];
+        });
+      }
+      return data;
+    }
   } catch (e) { /* ignore */ }
   return { transactions: [], goals: [] };
 }
@@ -377,7 +393,14 @@ document.getElementById('submitGoal').addEventListener('click', () => {
   if (!target || target <= 0) { showToast('Informe o valor total da meta.', 'error'); return; }
   if (current > target) { showToast('Valor guardado não pode ser maior que a meta.', 'error'); return; }
 
-  const goal = { id: uid(), name, target, current, emoji };
+  const today = new Date().toISOString().split('T')[0];
+  const goal = {
+    id: uid(), name, target, current, emoji,
+    investedAmount: current,
+    lastUpdate: today,
+    taxaDiaria: TAXA_DIARIA_PADRAO,
+    yieldHistory: [],
+  };
   state.goals.push(goal);
   saveState();
   document.getElementById('goalModal').classList.remove('open');
@@ -447,6 +470,13 @@ function transferToGoal(goalId, requestedAmount) {
 
   // Update goal
   goal.current = parseFloat((goal.current + amount).toFixed(2));
+  // Track invested amount (valor aportado)
+  if (typeof goal.investedAmount === 'undefined') goal.investedAmount = 0;
+  goal.investedAmount = parseFloat((goal.investedAmount + amount).toFixed(2));
+  // Set lastUpdate for yield tracking
+  if (!goal.lastUpdate) goal.lastUpdate = new Date().toISOString().split('T')[0];
+  if (typeof goal.taxaDiaria === 'undefined') goal.taxaDiaria = TAXA_DIARIA_PADRAO;
+  if (!goal.yieldHistory) goal.yieldHistory = [];
 
   // Register as expense transaction (internal transfer)
   const today = new Date().toISOString().split('T')[0];
@@ -527,6 +557,145 @@ function deleteGoal(id) {
 }
 
 // ==========================================
+// YIELD SYSTEM — RENDIMENTO AUTOMATICO
+// ==========================================
+
+/**
+ * Calcula juros compostos sobre o valor atual.
+ * Formula: valorAtual * (1 + taxaDiaria) ^ dias
+ */
+function calcularRendimentoMeta(valorAtual, taxaDiaria, dias) {
+  if (dias <= 0 || valorAtual <= 0) return valorAtual;
+  return valorAtual * Math.pow(1 + taxaDiaria, dias);
+}
+
+/**
+ * Aplica juros compostos em uma meta individual.
+ * Calcula dias desde a ultima atualizacao e atualiza o valor.
+ */
+function aplicarJurosMeta(goal) {
+  if (!goal.lastUpdate || goal.current <= 0) {
+    goal.lastUpdate = new Date().toISOString().split('T')[0];
+    return;
+  }
+  const hoje = new Date();
+  hoje.setHours(0, 0, 0, 0);
+  const ultima = new Date(goal.lastUpdate + 'T00:00:00');
+  ultima.setHours(0, 0, 0, 0);
+  const diffMs = hoje.getTime() - ultima.getTime();
+  const dias = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+  if (dias <= 0) return;
+
+  const taxa = goal.taxaDiaria || TAXA_DIARIA_PADRAO;
+  const valorAnterior = goal.current;
+  const novoValor = calcularRendimentoMeta(goal.current, taxa, dias);
+  const rendimento = novoValor - valorAnterior;
+
+  goal.current = parseFloat(novoValor.toFixed(2));
+  goal.lastUpdate = hoje.toISOString().split('T')[0];
+
+  if (!goal.yieldHistory) goal.yieldHistory = [];
+  goal.yieldHistory.push({
+    date: goal.lastUpdate,
+    value: goal.current,
+    yield: parseFloat(rendimento.toFixed(2)),
+    days: dias,
+  });
+  // Manter no maximo 365 registros
+  if (goal.yieldHistory.length > 365) {
+    goal.yieldHistory = goal.yieldHistory.slice(-365);
+  }
+}
+
+/**
+ * Atualiza todas as metas aplicando rendimento.
+ * Chamada ao abrir o app.
+ */
+function atualizarMetas() {
+  if (!state.goals || !state.goals.length) return;
+  let totalRendimento = 0;
+  state.goals.forEach(g => {
+    const antes = g.current;
+    aplicarJurosMeta(g);
+    totalRendimento += (g.current - antes);
+  });
+  if (totalRendimento > 0) {
+    saveState();
+    showToast('Rendimento aplicado: +' + fmt(totalRendimento), 'success');
+  }
+}
+
+/**
+ * Calcula totais de investimento (aportado, atual, lucro).
+ */
+function computeInvestmentTotals() {
+  let totalInvestido = 0;
+  let totalAtual = 0;
+  state.goals.forEach(g => {
+    totalInvestido += (g.investedAmount || 0);
+    totalAtual += (g.current || 0);
+  });
+  return {
+    invested: totalInvestido,
+    current: totalAtual,
+    profit: totalAtual - totalInvestido,
+  };
+}
+
+// ==========================================
+// RATE SIMULATION
+// ==========================================
+
+let simulationGoalId = null;
+
+function openRateSimulation(id) {
+  simulationGoalId = id;
+  const goal = state.goals.find(g => g.id === id);
+  if (!goal) return;
+  document.getElementById('simGoalName').textContent = goal.name;
+  document.getElementById('simRate').value = ((goal.taxaDiaria || TAXA_DIARIA_PADRAO) * 100).toFixed(4);
+  updateSimulation();
+  document.getElementById('rateSimModal').classList.add('open');
+}
+
+function closeRateSimulation() {
+  document.getElementById('rateSimModal').classList.remove('open');
+  simulationGoalId = null;
+}
+
+function updateSimulation() {
+  const goal = state.goals.find(g => g.id === simulationGoalId);
+  if (!goal) return;
+  const rateInput = parseFloat(document.getElementById('simRate').value);
+  if (isNaN(rateInput) || rateInput <= 0) return;
+  const taxa = rateInput / 100;
+  const valor = goal.current || 0;
+
+  const v3m = calcularRendimentoMeta(valor, taxa, 90);
+  const v6m = calcularRendimentoMeta(valor, taxa, 180);
+  const v12m = calcularRendimentoMeta(valor, taxa, 365);
+
+  document.getElementById('sim3m').textContent = fmt(v3m);
+  document.getElementById('sim6m').textContent = fmt(v6m);
+  document.getElementById('sim12m').textContent = fmt(v12m);
+}
+
+function applyNewRate() {
+  const goal = state.goals.find(g => g.id === simulationGoalId);
+  if (!goal) return;
+  const rateInput = parseFloat(document.getElementById('simRate').value);
+  if (isNaN(rateInput) || rateInput <= 0) {
+    showToast('Taxa invalida.', 'error');
+    return;
+  }
+  goal.taxaDiaria = rateInput / 100;
+  saveState();
+  closeRateSimulation();
+  showToast('Taxa atualizada!', 'success');
+  renderGoals();
+}
+
+// ==========================================
 // RENDER: DASHBOARD
 // ==========================================
 
@@ -544,12 +713,25 @@ function renderDashboard() {
   document.getElementById('totalIncomeDisplay').textContent = fmt(totalIncome);
   document.getElementById('totalExpenseDisplay').textContent = fmt(totalExpense);
 
+  // Investment summary
+  const inv = computeInvestmentTotals();
+  const investedEl = document.getElementById('investedDisplay');
+  const currentInvEl = document.getElementById('currentInvestDisplay');
+  const profitEl = document.getElementById('profitDisplay');
+  if (investedEl) investedEl.textContent = fmt(inv.invested);
+  if (currentInvEl) currentInvEl.textContent = fmt(inv.current);
+  if (profitEl) {
+    profitEl.textContent = (inv.profit >= 0 ? '+' : '') + fmt(inv.profit);
+    profitEl.classList.toggle('positive', inv.profit > 0);
+  }
+
   // Recent transactions (last 5)
   renderTransactionItems(document.getElementById('recentList'), monthTxs.slice(0, 5));
 
   // Charts
   renderCategoryChart(monthTxs);
   renderBalanceChart();
+  renderInvestmentChart();
 }
 
 // ==========================================
@@ -617,14 +799,20 @@ function renderGoals() {
     const pct = Math.min(100, (g.current / g.target) * 100);
     const remaining = g.target - g.current;
     const complete = pct >= 100;
+    const investido = g.investedAmount || 0;
+    const lucro = g.current - investido;
+    const taxaPct = ((g.taxaDiaria || TAXA_DIARIA_PADRAO) * 100).toFixed(4);
     return `
       <div class="goal-card" style="animation-delay:${i * 60}ms">
         <div class="goal-header">
           <div class="goal-title-row">
-            <span class="goal-emoji">${escHtml(g.emoji || '🎯')}</span>
+            <span class="goal-emoji">${escHtml(g.emoji || '\u{1F3AF}')}</span>
             <span class="goal-name">${escHtml(g.name)}</span>
           </div>
           <div class="goal-actions">
+            <button class="goal-action-btn" onclick="openRateSimulation('${g.id}')" title="Simular taxa">
+              <i class="fa-solid fa-chart-line"></i>
+            </button>
             <button class="goal-action-btn" onclick="openAddToGoal('${g.id}')" title="Adicionar valor">
               <i class="fa-solid fa-plus"></i>
             </button>
@@ -638,11 +826,29 @@ function renderGoals() {
           <span class="goal-sep">de</span>
           <span class="goal-target">${fmt(g.target)}</span>
         </div>
+        <div class="goal-yield-info">
+          <div class="yield-item">
+            <span class="yield-label">Aportado</span>
+            <span class="yield-value">${fmt(investido)}</span>
+          </div>
+          <div class="yield-item">
+            <span class="yield-label">Valor atual</span>
+            <span class="yield-value">${fmt(g.current)}</span>
+          </div>
+          <div class="yield-item lucro">
+            <span class="yield-label">Lucro</span>
+            <span class="yield-value profit-value${lucro > 0 ? ' positive' : ''}">${lucro > 0 ? '+' : ''}${fmt(lucro)}</span>
+          </div>
+          <div class="yield-item">
+            <span class="yield-label">Taxa/dia</span>
+            <span class="yield-value">${taxaPct}%</span>
+          </div>
+        </div>
         <div class="goal-progress-track">
           <div class="goal-progress-bar ${complete ? 'complete' : ''}" style="width: ${pct}%"></div>
         </div>
         <div class="goal-footer">
-          <span class="goal-pct ${complete ? 'complete' : ''}">${complete ? '🎉 Concluída!' : pct.toFixed(1) + '%'}</span>
+          <span class="goal-pct ${complete ? 'complete' : ''}">${complete ? '\u{1F389} Concluida!' : pct.toFixed(1) + '%'}</span>
           <span class="goal-remaining">${complete ? '' : `Faltam ${fmt(remaining)}`}</span>
         </div>
       </div>
@@ -848,9 +1054,109 @@ function renderAll() {
 }
 
 // ==========================================
+// RENDER: INVESTMENT CHART
+// ==========================================
+
+function renderInvestmentChart() {
+  const canvas = document.getElementById('investmentChart');
+  if (!canvas) return;
+
+  // Collect all yield history entries across all goals
+  const allEntries = [];
+  state.goals.forEach(g => {
+    if (g.yieldHistory && g.yieldHistory.length) {
+      g.yieldHistory.forEach(entry => {
+        allEntries.push({ date: entry.date, value: entry.value });
+      });
+    }
+  });
+
+  const emptyEl = document.getElementById('investmentEmpty');
+
+  if (!allEntries.length) {
+    if (emptyEl) emptyEl.classList.remove('hidden');
+    if (investmentChart) { investmentChart.destroy(); investmentChart = null; }
+    return;
+  }
+  if (emptyEl) emptyEl.classList.add('hidden');
+
+  // Aggregate by date
+  const dateMap = {};
+  allEntries.forEach(e => {
+    dateMap[e.date] = (dateMap[e.date] || 0) + e.value;
+  });
+  const sortedDates = Object.keys(dateMap).sort();
+  const labels = sortedDates.map(d => { const [y, m, day] = d.split('-'); return `${day}/${m}`; });
+  const data = sortedDates.map(d => dateMap[d]);
+
+  const ctx = canvas.getContext('2d');
+  if (investmentChart) investmentChart.destroy();
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, 130);
+  gradient.addColorStop(0, 'rgba(34,197,94,0.35)');
+  gradient.addColorStop(1, 'rgba(34,197,94,0)');
+
+  investmentChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [{
+        data,
+        borderColor: '#22c55e',
+        backgroundColor: gradient,
+        borderWidth: 2,
+        pointBackgroundColor: '#22c55e',
+        pointRadius: 2,
+        pointHoverRadius: 4,
+        tension: 0.4,
+        fill: true,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: '#1a1f2e',
+          borderColor: 'rgba(255,255,255,0.1)',
+          borderWidth: 1,
+          titleColor: '#f0f2f7',
+          bodyColor: '#8892a4',
+          callbacks: {
+            label: ctx => ` ${fmt(ctx.parsed.y)}`
+          }
+        }
+      },
+      scales: {
+        x: {
+          grid: { color: 'rgba(255,255,255,0.04)' },
+          ticks: { color: '#4a5568', font: { size: 9, family: 'DM Sans' }, maxTicksLimit: 6 },
+          border: { display: false }
+        },
+        y: {
+          grid: { color: 'rgba(255,255,255,0.04)' },
+          ticks: {
+            color: '#4a5568',
+            font: { size: 9, family: 'DM Sans' },
+            callback: v => v >= 1000 ? `${(v/1000).toFixed(1)}k` : v,
+            maxTicksLimit: 4,
+          },
+          border: { display: false }
+        }
+      },
+      animation: { duration: 800 }
+    }
+  });
+}
+
+// ==========================================
 // INIT
 // ==========================================
 
 // Set initial month labels
 document.getElementById('monthLabel').textContent = monthName(currentMonth, currentYear);
 document.getElementById('monthLabelPlan').textContent = monthName(currentMonthPlan, currentYearPlan);
+
+// Apply yield on app load
+atualizarMetas();
