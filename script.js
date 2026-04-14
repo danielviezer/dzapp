@@ -57,11 +57,35 @@ let toastTimer = null;
 // ==========================================
 
 function loadState() {
+  const defaults = { transactions: [], goals: [] };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return defaults;
+    const transactions = Array.isArray(parsed.transactions)
+      ? parsed.transactions.filter(t =>
+          t && typeof t === 'object'
+          && typeof t.id === 'string'
+          && (t.type === 'income' || t.type === 'expense')
+          && typeof t.description === 'string'
+          && typeof t.amount === 'number' && isFinite(t.amount) && t.amount > 0
+          && typeof t.category === 'string'
+          && typeof t.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date)
+        )
+      : [];
+    const goals = Array.isArray(parsed.goals)
+      ? parsed.goals.filter(g =>
+          g && typeof g === 'object'
+          && typeof g.id === 'string'
+          && typeof g.name === 'string'
+          && typeof g.target === 'number' && isFinite(g.target) && g.target > 0
+          && typeof g.current === 'number' && isFinite(g.current) && g.current >= 0
+        )
+      : [];
+    return { transactions, goals };
   } catch (e) { /* ignore */ }
-  return { transactions: [], goals: [] };
+  return defaults;
 }
 
 function saveState() {
@@ -573,21 +597,21 @@ function renderTransactionItems(container, txs) {
   }
   container.innerHTML = txs.map((tx, i) => `
     <div class="tx-item${tx.isGoalTransfer ? ' goal-transfer' : ''}" style="animation-delay:${i * 40}ms">
-      <div class="tx-icon ${tx.type}">${CATEGORY_ICONS[tx.category] || (tx.type === 'income' ? '💰' : '💸')}</div>
+      <div class="tx-icon ${escAttr(tx.type)}">${escHtml(CATEGORY_ICONS[tx.category] || (tx.type === 'income' ? '💰' : '💸'))}</div>
       <div class="tx-info">
         <div class="tx-desc">${escHtml(tx.description)}</div>
         <div class="tx-meta">
-          <span>${fmtDate(tx.date)}</span>
-          <span class="tx-cat-badge${tx.isGoalTransfer ? ' meta-badge' : ''}">${CATEGORY_LABELS[tx.category] || tx.category}</span>
+          <span>${escHtml(fmtDate(tx.date))}</span>
+          <span class="tx-cat-badge${tx.isGoalTransfer ? ' meta-badge' : ''}">${escHtml(CATEGORY_LABELS[tx.category] || tx.category)}</span>
         </div>
       </div>
       <div class="tx-right">
-        <span class="tx-amount ${tx.type}">${tx.type === 'income' ? '+' : '-'}${fmt(tx.amount)}</span>
+        <span class="tx-amount ${escAttr(tx.type)}">${tx.type === 'income' ? '+' : '-'}${fmt(tx.amount)}</span>
         <div class="tx-actions">
-          ${!tx.isGoalTransfer ? `<button class="tx-edit" onclick="openEditTransaction('${tx.id}')" aria-label="Editar">
+          ${!tx.isGoalTransfer ? `<button class="tx-edit" data-action="edit-tx" data-id="${escAttr(tx.id)}" aria-label="Editar">
             <i class="fa-solid fa-pen"></i>
           </button>` : ''}
-          <button class="tx-delete" onclick="deleteTransaction('${tx.id}')" aria-label="Remover">
+          <button class="tx-delete" data-action="delete-tx" data-id="${escAttr(tx.id)}" aria-label="Remover">
             <i class="fa-solid fa-trash-can"></i>
           </button>
         </div>
@@ -598,6 +622,10 @@ function renderTransactionItems(container, txs) {
 
 function escHtml(str) {
   return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function escAttr(str) {
+  return String(str).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
 // ==========================================
@@ -625,10 +653,10 @@ function renderGoals() {
             <span class="goal-name">${escHtml(g.name)}</span>
           </div>
           <div class="goal-actions">
-            <button class="goal-action-btn" onclick="openAddToGoal('${g.id}')" title="Adicionar valor">
+            <button class="goal-action-btn" data-action="add-to-goal" data-id="${escAttr(g.id)}" title="Adicionar valor">
               <i class="fa-solid fa-plus"></i>
             </button>
-            <button class="goal-action-btn del" onclick="deleteGoal('${g.id}')" title="Remover meta">
+            <button class="goal-action-btn del" data-action="delete-goal" data-id="${escAttr(g.id)}" title="Remover meta">
               <i class="fa-solid fa-trash-can"></i>
             </button>
           </div>
@@ -642,7 +670,7 @@ function renderGoals() {
           <div class="goal-progress-bar ${complete ? 'complete' : ''}" style="width: ${pct}%"></div>
         </div>
         <div class="goal-footer">
-          <span class="goal-pct ${complete ? 'complete' : ''}">${complete ? '🎉 Concluída!' : pct.toFixed(1) + '%'}</span>
+          <span class="goal-pct ${complete ? 'complete' : ''}">${complete ? '🎉 Concluída!' : escHtml(pct.toFixed(1) + '%')}</span>
           <span class="goal-remaining">${complete ? '' : `Faltam ${fmt(remaining)}`}</span>
         </div>
       </div>
@@ -846,6 +874,21 @@ function renderAll() {
   renderGoals();
   renderPlan();
 }
+
+// ==========================================
+// EVENT DELEGATION
+// ==========================================
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const id = btn.dataset.id;
+  if (action === 'edit-tx') openEditTransaction(id);
+  else if (action === 'delete-tx') deleteTransaction(id);
+  else if (action === 'add-to-goal') openAddToGoal(id);
+  else if (action === 'delete-goal') deleteGoal(id);
+});
 
 // ==========================================
 // INIT
